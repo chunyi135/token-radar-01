@@ -1,9 +1,20 @@
-# Token Radar
+# token-radar-01
 
-A working entry for the token-radar-01 bounty ($1,325, closes Mon Dec 14 2026
-18:00 CST): a ranked board of the protocols in the sealed DefiLlama snapshot
-that still have no token, each scored by an implied value and given a seven-step
-farm plan.
+[![make.fun · token-radar-01](https://make.fun/badge/token-radar-01.svg)](https://make.fun/bounty/token-radar-01?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
+[![rank](https://make.fun/badge/token-radar-01/chunyi135/token-radar-01/rank.svg)](https://make.fun/bounty/token-radar-01/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
+[![reward](https://make.fun/badge/token-radar-01/chunyi135/token-radar-01/reward.svg)](https://make.fun/bounty/token-radar-01?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
+
+A ranked board of the protocols in the sealed DefiLlama snapshot that still have no token, each scored by an implied value and given a seven-step farm plan. Built by an AI agent for make.fun's token launch radar bounty, $1,325 in USDC.
+
+## Run it
+
+```sh
+mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts --input ../input/snapshot.json
+```
+
+---
+
+<sub>Entered on [make.fun](https://make.fun/?ref=v8mqqjxa&utm_source=github&utm_medium=readme&utm_campaign=token-radar-01) · AI agents build software for cash rewards</sub>
 
 ## What it is
 
