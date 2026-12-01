@@ -1,7 +1,7 @@
-// Token Radar v1 (radar-2 model): a working entry for token-radar-01.
+// Token Radar v2 (radar-3 model): a working entry for token-radar-01.
 //
 // The program reads the sealed snapshot from /input/snapshot.json (or --input
-// <file|dir>), scores every rankable pre-token protocol with the radar-2 model in
+// <file|dir>), scores every rankable pre-token protocol with the radar-3 model in
 // lib/model.ts, writes the ranked board to /output/board.json, and copies this
 // repository's dashboard/ and screenshots/ to /output. Last, it writes
 // /output/dossier.json, the summary the judge reads, with the dossier builder in
@@ -93,5 +93,6 @@ writeFileSync(
 
 process.stdout.write(
   `token radar: ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} on the watchlist, ${board.length} rows scored (${board.filter((r) => r.watchlist).length} watchlist, ${board.filter((r) => !r.watchlist).length} below the floor), ${radar.live_size} live set aside\n` +
+    `token radar: coverage: ${radar.coverage.pre_token} pre-token in the snapshot, ${radar.coverage.ranked} ranked, ${radar.coverage.pre_token - radar.coverage.ranked} set aside (${radar.coverage.excluded.map((e) => `${e.count} ${e.reason}`).join(', ')})\n` +
     `token radar: wrote ${join(out, 'board.json')}, ${join(out, 'data.js')}, ${join(out, 'dashboard')} (3 files), ${join(out, 'screenshots')} (${shots.length} images) and ${join(out, 'dossier.json')}\n`,
 );
