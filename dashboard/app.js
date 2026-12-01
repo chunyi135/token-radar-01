@@ -13,9 +13,20 @@
     return;
   }
 
-  const MODEL = DATA.model || { base_multiple: 0.3, growth_weight: 1, growth_floor: -75, growth_cap: 200, age_floor: 0.5, age_range: 1, age_days: 1460 };
+  const MODEL = DATA.model || { base_multiple: 0.3, growth_weight: 1, growth_floor: -75, growth_cap: 200, growth_knee: 50, growth_tail_weight: 0.5, age_floor: 0.5, age_range: 1, age_days: 1460, leader_bonus: 0.25, leader_min_peers: 3, chains_bonus: 0.02, chains_cap: 5 };
   const UNKNOWN_AGE = typeof DATA.unknown_age_days === 'number' ? DATA.unknown_age_days : 365;
   const bySlug = new Map(DATA.rows.map((r) => [r.slug, r]));
+
+  // The category totals of the ranked set, for the leader share: the same sums
+  // lib/model.ts builds, recomputed here from the same rows.
+  const categoryTotals = new Map();
+  for (const r of DATA.rows) {
+    const key = r.category || '(uncategorised)';
+    const s = categoryTotals.get(key) || { total: 0, peers: 0 };
+    s.total += r.tvl_usd;
+    s.peers += 1;
+    categoryTotals.set(key, s);
+  }
 
   // ---------------------------------------------------------------- formatting
 
@@ -38,20 +49,34 @@
   };
   const fmtMult = (n) => `${n.toFixed(2)}×`;
 
-  // ---------------------------------------------------------------- the radar-2 model, as in lib/model.ts
+  // ---------------------------------------------------------------- the radar-3 model, as in lib/model.ts
 
   const clamp = (n, lo, hi) => Math.max(lo, Math.min(hi, n));
   function impliedOf(row) {
     const growth = clamp(row.change_7d == null ? 0 : row.change_7d, MODEL.growth_floor, MODEL.growth_cap);
-    const growthMult = 1 + (growth / 100) * MODEL.growth_weight;
+    // Growth at face value to the knee, then at half weight: a one-week spike
+    // past +50% is a print, not a track record.
+    const belowKnee = Math.min(growth, MODEL.growth_knee);
+    const aboveKnee = Math.max(growth - MODEL.growth_knee, 0) * MODEL.growth_tail_weight;
+    const growthMult = 1 + ((belowKnee + aboveKnee) / 100) * MODEL.growth_weight;
     const age = row.age_days == null ? UNKNOWN_AGE : row.age_days;
     const ageMult = MODEL.age_floor + (Math.min(Math.max(age, 0), MODEL.age_days) / MODEL.age_days) * MODEL.age_range;
+    // The category leader: the largest pre-token protocol in a category with
+    // three or more ranked rows is the likeliest launch in it.
+    const stats = categoryTotals.get(row.category || '(uncategorised)');
+    const share = stats && stats.peers >= MODEL.leader_min_peers && stats.total > 0 ? row.tvl_usd / stats.total : 0;
+    const leaderMult = 1 + MODEL.leader_bonus * share;
+    const chainsMult = 1 + MODEL.chains_bonus * Math.min(Math.max(row.chains.length - 1, 0), MODEL.chains_cap);
     return {
-      implied: Math.max(1, Math.round(row.tvl_usd * MODEL.base_multiple * growthMult * ageMult)),
+      implied: Math.max(1, Math.round(row.tvl_usd * MODEL.base_multiple * growthMult * ageMult * leaderMult * chainsMult)),
+      base: row.tvl_usd * MODEL.base_multiple,
       growth,
       growthMult,
       age,
       ageMult,
+      share,
+      leaderMult,
+      chainsMult,
     };
   }
   const gasFor = (chain) => {
@@ -98,6 +123,22 @@
     if (c.includes('synthetic')) return `Mint $${capital} of the synthetic asset on ${name} and hold it.`;
     return `Deposit $${capital} of USDC into ${name} on ${chain} and keep the position open.`;
   }
+  function weeklyActionFor(row, capital, chain) {
+    const c = (row.category || '').toLowerCase();
+    if (c.includes('lend') || c.includes('cdp') || c.includes('collateral')) return 'Repay a small part of the borrow, then supply it back, so the position shows fresh activity.';
+    if (c.includes('dex') || c.includes('liquidity manager')) return 'Swap a small amount through the pool, then add it back as liquidity.';
+    if (c.includes('yield') || c.includes('leveraged farm') || c.includes('farm')) return 'Claim any rewards that accrued, then deposit them back into the vault.';
+    if (c.includes('perpetual') || c.includes('derivative') || c.includes('basis trading') || c.includes('options')) return 'Close the hedge and open a fresh one at the same size.';
+    if (c.includes('prediction')) return 'Settle the last market and place one new position.';
+    if (c.includes('curator') || c.includes('allocator') || c.includes('onchain capital')) return `Check the vault's new allocations and add a small top-up.`;
+    if (c.includes('stable') || c.includes('algo-stable') || c.includes('dual-token')) return 'Swap a small amount into the stable asset and hold it.';
+    if (c.includes('rwa')) return `Check the yield asset's new issuance and add a small top-up.`;
+    if (c.includes('insurance')) return `Check the policy's renewal date and top up the cover if it lapses.`;
+    if (c.includes('staking') || c.includes('restak')) return 'Claim the staking rewards and restake them.';
+    if (c.includes('launchpad')) return `Check the next launch's window and keep the allocation funded.`;
+    if (c.includes('governance')) return 'Vote on the newest proposal, then check the next one.';
+    return 'Make one qualifying action, such as a deposit, a swap or a vote.';
+  }
   function farmSteps(row) {
     const chain = row.chains.length > 0 ? row.chains[0] : 'its main chain';
     const gas = gasFor(chain);
@@ -105,12 +146,14 @@
     const hold = holdDaysFor(row.age_days);
     const third = row.chains.length > 1
       ? { text: `Repeat the deposit on ${row.chains[1]} so the activity shows on more than one chain ${row.name} runs on.`, cost: `$${capital} more capital and about ${fmtGas(gasFor(row.chains[1]))} of gas on ${row.chains[1]}`, time: '10 minutes' }
-      : { text: `Set a calendar reminder for ${row.name}'s next points epoch or snapshot date, so you act before it closes.`, cost: 'nothing', time: '2 minutes' };
+      : row.age_days != null && row.age_days < 180
+        ? { text: `Open ${row.name}'s own docs and check whether it runs a points program; write down which actions it counts.`, cost: 'nothing', time: '10 minutes' }
+        : { text: `Set a calendar reminder for ${row.name}'s next points epoch or snapshot date, so you act before it closes.`, cost: 'nothing', time: '2 minutes' };
     return [
       { text: 'Use a fresh wallet that holds only the funds you plan to farm, and keep its seed phrase offline.', cost: 'under $3 of gas for the first transaction', time: '5 minutes' },
       { text: actionFor(row, capital, chain), cost: `$${capital} of capital and about ${fmtGas(gas)} of gas on ${chain}`, time: '15 minutes to set up' },
       third,
-      { text: 'Make one qualifying action each week, such as a deposit, a borrow, a swap or a vote.', cost: `about ${fmtGas(gas)} of gas a week on ${chain}`, time: '10 minutes a week' },
+      { text: weeklyActionFor(row, capital, chain), cost: `about ${fmtGas(gas)} of gas a week on ${chain}`, time: '10 minutes a week' },
       { text: `Hold the position for at least ${hold} days so the activity is counted in more than one snapshot.`, cost: `the $${capital} stays in the position`, time: `${hold} days` },
       { text: `Before you withdraw, open ${row.name}'s own points or rewards page and claim only from the link it publishes.`, cost: 'no fee to check, and never pay to claim', time: '10 minutes' },
       { text: 'Write the wallet, the dates and every transaction in a farm log so you can repeat the position or unwind it.', cost: 'nothing but the log', time: '5 minutes' },
@@ -126,6 +169,7 @@
       category: p.get('category') || '',
       chain: p.get('chain') || '',
       watchlistOnly: p.get('wl') === '1',
+      hotOnly: p.get('hot') === '1',
       tab: p.get('tab') === 'live' ? 'live' : 'pre-token',
       sort: p.get('sort') || 'implied',
       dir: p.get('dir') === 'asc' ? 'asc' : 'desc',
@@ -139,6 +183,7 @@
     if (state.category) p.set('category', state.category);
     if (state.chain) p.set('chain', state.chain);
     if (state.watchlistOnly) p.set('wl', '1');
+    if (state.hotOnly) p.set('hot', '1');
     if (state.tab === 'live') p.set('tab', 'live');
     if (state.sort !== 'implied') p.set('sort', state.sort);
     if (state.dir !== 'desc') p.set('dir', state.dir);
@@ -162,6 +207,7 @@
     if (state.category) rows = rows.filter((r) => r.category === state.category);
     if (state.chain) rows = rows.filter((r) => r.chains.includes(state.chain));
     if (state.watchlistOnly) rows = rows.filter((r) => r.watchlist);
+    if (state.hotOnly) rows = rows.filter((r) => (r.change_7d ?? -Infinity) >= 20);
     const dir = state.dir === 'asc' ? 1 : -1;
     const key = state.sort;
     const by = {
@@ -242,6 +288,13 @@
     const m = impliedOf(row);
     const recomputed = m.implied === row.implied_value_usd;
     const steps = farmSteps(row);
+    const chain0 = row.chains.length > 0 ? row.chains[0] : 'its main chain';
+    const setupGas = gasFor(chain0);
+    const capital = capitalFor(row);
+    const hold = holdDaysFor(row.age_days);
+    const leaderNote = m.share > 0
+      ? `${(m.share * 100).toFixed(1)}% of ${row.category || 'its category'} · ${row.category_peers || ''} ranked`
+      : 'fewer than 3 ranked in category — no leader bonus';
     const stepHtml = steps.map((s) => {
       const match = s.match(/^(.+?) Cost: (.+?)\. Time: (.+?)\.$/);
       if (!match) return `<li>${esc(s)}</li>`;
@@ -263,18 +316,42 @@
           <div><span>TVL</span><b>${fmtUsd(row.tvl_usd)}</b></div>
           <div><span>7-day change</span><b class="${row.change_7d == null ? '' : row.change_7d > 0 ? 'pos' : row.change_7d < 0 ? 'neg' : ''}">${fmtPct(row.change_7d)}</b></div>
           <div><span>Age (time with no token)</span><b>${row.age_days == null ? `unknown — scored at the snapshot median, ${UNKNOWN_AGE} days` : fmtAge(row.age_days)}</b></div>
+          <div><span>Base value (TVL × 0.30)</span><b>${fmtUsd(m.base)}</b></div>
           <div><span>Growth multiplier</span><b>${fmtMult(m.growthMult)}</b></div>
           <div><span>Age multiplier</span><b>${fmtMult(m.ageMult)}</b></div>
+          <div><span>Leader multiplier · ${esc(leaderNote)}</span><b>${fmtMult(m.leaderMult)}</b></div>
+          <div><span>Chains multiplier · ${row.chains.length} chain${row.chains.length === 1 ? '' : 's'}</span><b>${fmtMult(m.chainsMult)}</b></div>
           <div><span>Implied value</span><b class="total">${fmtUsd(row.implied_value_usd)}</b></div>
         </div>
         <p class="note ${recomputed ? 'match-ok' : 'match-bad'}">Recomputed from the snapshot figures above: <b>${fmtUsd(m.implied)}</b> — ${recomputed ? 'matches board.json.' : 'does not match board.json; the board is wrong.'}</p>
       </div>
       <div class="detail-section">
         <h3>Farm plan: seven steps</h3>
+        <p class="farm-cost">Setup: <b>$${capital} of capital</b> + about ${fmtGas(setupGas)} of gas · upkeep about ${fmtGas(setupGas)} a week · hold at least ${hold} days.</p>
         <ol class="steps">${stepHtml}</ol>
         <p class="note">A plan is a start, not a promise: this protocol's own page decides whether it runs a points program. Never pay to claim, and check the protocol's own announcement before you send money.</p>
       </div>
     </section>`;
+  }
+
+  // The coverage line: how the snapshot's protocols become this board, with one
+  // reason for every pre-token protocol set aside.
+  function coverageHtml() {
+    const c = DATA.coverage;
+    if (!c) return '';
+    const plural = {
+      'centralised exchange': 'centralised exchanges',
+      'liquid staking': 'liquid-staking products',
+      'liquid restaking': 'liquid-restaking products',
+      'restaked BTC': 'restaked-BTC products',
+      bridge: 'bridges',
+      'canonical bridge': 'canonical bridges',
+      'versioned deployment': 'versioned deployments',
+      'exchange product': 'exchange products',
+      'staking product': 'staking products',
+    };
+    const setAside = c.excluded.map((e) => `${e.count} ${plural[e.reason] || e.reason}`).join(', ');
+    return `<div class="coverage"><b>Coverage:</b> ${c.snapshot_protocols} protocols in the snapshot → ${c.pre_token} record no token → <b>${c.ranked} ranked</b>. ${c.pre_token - c.ranked} set aside, one reason each: ${esc(setAside)}. The ${c.live_size} largest live-token protocols are on the Live tab.</div>`;
   }
 
   function render() {
@@ -282,10 +359,17 @@
     const rows = state.tab === 'pre-token' ? filteredRows() : [];
     const selected = state.selected ? bySlug.get(state.selected) || null : null;
     const model = DATA.model;
-    const formula = `implied_value = max(1, round(
+    const formula = `growth = clamp(change_7d, ${model.growth_floor}, ${model.growth_cap})
+implied_value = max(1, round(
   tvl_usd × ${model.base_multiple}
-        × (1 + clamp(change_7d, ${model.growth_floor}, ${model.growth_cap}) / 100 × ${model.growth_weight})
-        × (${model.age_floor} + min(age_days, ${model.age_days}) / ${model.age_days} × ${model.age_range})))`;
+        × (1 + (min(growth, ${model.growth_knee}) + max(growth - ${model.growth_knee}, 0) × ${model.growth_tail_weight}) / 100)
+        × (${model.age_floor} + min(age_days, ${model.age_days}) / ${model.age_days} × ${model.age_range})
+        × (1 + ${model.leader_bonus} × category_share)
+        × (1 + ${model.chains_bonus} × min(chains - 1, ${model.chains_cap}))))`;
+    const cov = DATA.coverage;
+    const coverageNote = cov
+      ? ` Of the ${cov.pre_token} protocols that record no token, ${cov.ranked} are ranked and ${cov.pre_token - cov.ranked} are set aside with one reason each (see the coverage line above). Versioned deployments are set aside because the deployment is named, not the protocol: ranking both versions would count one protocol twice.`
+      : '';
     app.innerHTML = `<div class="shell">
       <header class="top">
         <div class="brand"><span class="mark" aria-hidden="true"></span><span class="brand-name">Token Radar</span></div>
@@ -293,13 +377,14 @@
       </header>
       <div class="lede">
         <h1>Which protocols are still to launch a token — and what would one be worth?</h1>
-        <p><b>${DATA.rows.length} protocols</b> in the snapshot record no token. They are ranked below by implied value: <b>TVL × 7-day growth × time running with no token</b>. The ${DATA.live.length} largest protocols whose tokens already trade are set aside on the Live tab, so this board never ranks a token that already exists.</p>
+        <p><b>${DATA.rows.length} protocols</b> in the snapshot record no token. They are ranked below by implied value: <b>TVL × 7-day growth × time running with no token</b>, with a bonus for leading its category and for running on more chains. The ${DATA.live.length} largest protocols whose tokens already trade are set aside on the Live tab, so this board never ranks a token that already exists.</p>
         <div class="facts">
           <div class="fact"><span>Watchlist covered</span><b>${wlCount} <small>of ${DATA.watchlist_size}</small></b></div>
           <div class="fact"><span>Board rows</span><b>${DATA.rows.length} <small>pre-token</small></b></div>
           <div class="fact"><span>Live, set aside</span><b>${DATA.live.length} <small>token trading</small></b></div>
           <div class="fact"><span>TVL floor</span><b>${fmtUsd(DATA.floor_usd)}</b></div>
         </div>
+        ${coverageHtml()}
       </div>
       <div class="controls" role="search">
         <div class="tabs">
@@ -316,6 +401,7 @@
           ${chains.map((c) => `<option value="${esc(c)}" ${state.chain === c ? 'selected' : ''}>${esc(c)}</option>`).join('')}
         </select></div>
         <label class="check"><input id="wl" type="checkbox" ${state.watchlistOnly ? 'checked' : ''}> Watchlist only</label>
+        <label class="check"><input id="hot" type="checkbox" ${state.hotOnly ? 'checked' : ''}> Heating up (7d ≥ +20%)</label>
         <span class="count" id="count">${state.tab === 'pre-token' ? `${rows.length} shown` : `${DATA.live.length} shown`}</span>
       </div>
       ${selected ? detailSection(selected) : state.selected ? `<section class="panel empty"><h2>No protocol “${esc(state.selected)}” on this board</h2><p>The slug may have been left out because its token trades, or because it is wrapped, staked or bridged.</p><button class="button" data-action="close-detail" type="button">Back to the board</button></section>` : ''}
@@ -328,13 +414,13 @@
       </section>
       ${state.tab === 'pre-token' ? `<section class="panel model">
         <h2>How the value is scored</h2>
-        <p>Every figure is from the snapshot itself: the TVL a protocol holds, its 7-day TVL change, and how long it has run without a token. No protocol is named in the model — a name never changes a score. A protocol with no listing date is scored at the snapshot's median listed age, ${UNKNOWN_AGE} days.</p>
+        <p>Every figure is from the snapshot itself: the TVL a protocol holds, its 7-day TVL change, how long it has run without a token, its share of its category's ranked TVL, and how many chains it runs on. No protocol is named in the model — a name never changes a score. A protocol with no listing date is scored at the snapshot's median listed age, ${UNKNOWN_AGE} days. Growth past +${model.growth_knee}% in a week counts at half weight: a one-week spike is a print, not a track record. The category-leader bonus only applies where a category has ${model.leader_min_peers} or more ranked rows.</p>
         <pre class="formula">${esc(formula)}</pre>
-        <p style="margin-top:12px">Wrapped, staked and bridged products are not on this board: a wrapped token is a token that already trades, so ranking it would answer the wrong question. Their underlying tokens are listed on the Live tab instead.</p>
+        <p style="margin-top:12px">Wrapped, staked and bridged products are not on this board: a wrapped token is a token that already trades, so ranking it would answer the wrong question. Their underlying tokens are listed on the Live tab instead.${coverageNote}</p>
       </section>` : ''}
       <footer class="foot">
         <p>Source: ${esc(DATA.source)} (DefiLlama), snapshot ${esc(DATA.as_of)}, floor ${fmtUsd(DATA.floor_usd)} TVL. Implied value is this entry's own estimate from the snapshot — it is not a price, a prediction or a promise, and it is not investment advice.</p>
-        <p>Token Radar v1, model ${esc(DATA.model_version)}. The page's data lives in data.js; no network is used.</p>
+        <p>Token Radar v2, model ${esc(DATA.model_version)}. The page's data lives in data.js; no network is used.</p>
       </footer>
     </div>`;
     app.setAttribute('aria-busy', 'false');
@@ -352,6 +438,8 @@
     if (chain) chain.addEventListener('change', () => { state.chain = chain.value; state.selected = null; writeHash(); render(); });
     const wl = document.getElementById('wl');
     if (wl) wl.addEventListener('change', () => { state.watchlistOnly = wl.checked; state.selected = null; writeHash(); render(); });
+    const hot = document.getElementById('hot');
+    if (hot) hot.addEventListener('change', () => { state.hotOnly = hot.checked; state.selected = null; writeHash(); render(); });
     app.querySelectorAll('[data-tab]').forEach((b) => b.addEventListener('click', () => {
       state.tab = b.getAttribute('data-tab');
       state.selected = null;
@@ -382,7 +470,7 @@
       render();
     }));
     app.querySelectorAll('[data-action="clear"]').forEach((b) => b.addEventListener('click', () => {
-      state.q = ''; state.category = ''; state.chain = ''; state.watchlistOnly = false; state.selected = null;
+      state.q = ''; state.category = ''; state.chain = ''; state.watchlistOnly = false; state.hotOnly = false; state.selected = null;
       writeHash();
       render();
     }));
